@@ -372,7 +372,8 @@ function connect() {
   // (teleop-conn: a page can say when the connection is lost, e.g. the screening test's banner)
   ws.onopen = () => { wsOpen = true; connEl.className = 'ok'; viewYawSent = null;
     window.dispatchEvent(new CustomEvent('teleop-conn', { detail: { open: true } })); };
-  ws.onclose = () => { wsOpen = false; connEl.className = 'bad'; setTimeout(connect, 1000);
+  ws.onclose = () => { wsOpen = false; connEl.className = 'bad';
+    if (!window.__teleopNoReconnect) setTimeout(connect, 1000);     // (a page may stop it: the session is over)
     window.dispatchEvent(new CustomEvent('teleop-conn', { detail: { open: false } })); };
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {

@@ -552,6 +552,9 @@ async function checkConn() {
       ? '<b>Your test is complete.</b> Thank you! You can close this tab.'
       : '<b>This test session has ended.</b> Go back to the <a href="/">start page</a> and enter the same email: '
         + 'if you still have an attempt left, you can start again.');
+    window.__teleopNoReconnect = true;                      // (no more reconnects either)
+    $('robotState').textContent = 'Robot disconnected';
+    $('robotState').className = 'bad';
     return;                                                  // (no more checks: it won't come back)
   }
   if (secs > 3) connBanner(st ? '<b>Connection to the robot lost.</b> Reconnecting…'

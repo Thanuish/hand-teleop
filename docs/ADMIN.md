@@ -63,9 +63,11 @@ for a new server). An attempt **counts only once the first scored game's countdo
 the camera check and the practice round are free: if the browser crashes or the tab closes before
 that, the candidate just enters their email again and starts over.
 
-- **Connection drop or closed tab mid-test:** the candidate enters the same email again (any browser)
-  and goes back to the test that is still running, as long as its simulator is alive (20 min without a
-  connection by default).
+- **Connection drop or closed tab mid-test:** the candidate enters the same email again **in the same
+  browser** and goes back to the test that is still running, as long as its simulator is alive (20 min
+  without a connection by default). Another browser can't take over a running test (the email alone
+  isn't proof of who someone is): it is told the test is open elsewhere. If that test's simulator has
+  stopped before the first scored game, the other browser starts afresh (nothing was counted).
 - **Several attempts:** a person is ranked by their **best finished attempt**. The report lists all of
   them, with which ones counted.
 - **Allow retake** gives that email **one more attempt** on top of the limit. Nothing is voided:

@@ -404,6 +404,8 @@ export class HandControl {
     this.holding = false;
     this.log = [];
     this.lastLog = null;
+    this.detectErrors = 0;                         // (this page's tracker failing frame after frame)
+    this.restarting = false;                       // (the watchdog: see _watchdog)
   }
 
   async start(video) {
@@ -429,14 +431,25 @@ export class HandControl {
       this.benchResult = Object.fromEntries(ORDER.filter(k => b[k].length > 4).map(k => [k, Math.round(med(b[k]))]));
       this.path = Object.entries(this.benchResult).sort((x, y) => x[1] - y[1])[0][0];
     };
-    shared && (shared.onResult = (m) => { if (this.path === 'worker') { took(this.now() - m.t); this._result(m); } });
+    this._onShared = (m) => { if (this.path === 'worker') { took(this.now() - m.t); this._result(m); } };
+    if (shared) shared.onResult = this._onShared;
     this.running = true;
     const canvas = document.createElement('canvas');
-    this._pump = () => {
-      if (!this.running) return;
-      if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(this._pump);
-      else requestAnimationFrame(this._pump);
-      if (video.readyState < 2 || !video.videoWidth) return;
+    // the frame pump, one per camera (setVideo: a new camera, a new pump; the old one stops)
+    this._gen = 0;
+    this._loop = (gen) => {
+      const pump = () => {
+        if (!this.running || gen !== this._gen) return;
+        const video = this.video;
+        if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(pump);
+        else requestAnimationFrame(pump);
+        if (video.readyState < 2 || !video.videoWidth) return;
+        this.lastFrameAt = this.now();
+        frame(video);
+      };
+      pump();
+    };
+    const frame = (video) => {
       if (this.path === 'server') { this._sendToServer(video); return; }
       if (this.path !== 'worker') {
         const mt = mains[this.path];
@@ -444,14 +457,19 @@ export class HandControl {
         const t = performance.now();
         mt.lastT = Math.max(mt.lastT + 1, Math.round(t));
         let r = null;
-        try { r = mt.hands.detectForVideo(video, mt.lastT); } catch (e) { console.warn('hand tracker:', e); }
+        try { r = mt.hands.detectForVideo(video, mt.lastT); this.detectErrors = 0; } catch (e) {
+          console.warn('hand tracker:', e);
+          // (failing on every frame: its graphics context is gone. The watchdog starts another)
+          if (++this.detectErrors > 30 && !this.restarting) this._restartTracker('detect errors');
+        }
         const ms = performance.now() - t;
         took(ms);
         this._result({ t, lm: r?.landmarks?.[0] || null, wl: r?.worldLandmarks?.[0] || null, pose: null, ms });
         return;
       }
-      if (!shared || shared.busy) return;                // (only the newest frame: no queue)
-      shared.busy = true;
+      const s = shared;                                  // (this worker: a restart makes another)
+      if (!s || s.busy) return;                          // (only the newest frame: no queue)
+      s.busy = true;
       const k = Math.min(1, (this.opts.maxFrame || SETTINGS.maxFrame) / Math.max(video.videoWidth, video.videoHeight));
       const w = Math.round(video.videoWidth * k), h = Math.round(video.videoHeight * k);
       const t = performance.now();
@@ -459,18 +477,75 @@ export class HandControl {
       // Pose model would only take the graphics chip's time from the hand tracker)
       const pose = SETTINGS.forearm && SETTINGS.handRotation && this.opts.forearm !== false && this.camera === 'front'
         && (this.frameNo++ % SETTINGS.poseEvery === 0);
-      const send = (bmp) => shared.worker.postMessage({ type: 'frame', bitmap: bmp, t, pose }, [bmp]);
+      const send = (bmp) => s.worker.postMessage({ type: 'frame', bitmap: bmp, t, pose }, [bmp]);
       createImageBitmap(video, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' }).then(send).catch(() => {
         canvas.width = w; canvas.height = h;                 // (older browsers: through a canvas)
         canvas.getContext('2d').drawImage(video, 0, 0, w, h);
-        createImageBitmap(canvas).then(send).catch(() => { shared.busy = false; });
+        createImageBitmap(canvas).then(send).catch(() => { s.busy = false; });
       });
     };
-    this._pump();
+    this.startedAt = this.lastResultAt = this.now();
+    this._loop(this._gen);
     this._keyTimer = setInterval(() => this._keyTick(), 16);
+    this._watchTimer = setInterval(() => this._watchdog(), 1000);
   }
 
-  stop() { this.running = false; clearInterval(this._keyTimer); this.srv?.ws.close(); if (shared) shared.onResult = null; }
+  /** The tracking must never die silently (it did, for some candidates, when a game started: the
+   *  camera's frames kept coming, the tracker's answers stopped, and the robot got nothing). Every
+   *  second: no new camera frame for 3 s -> opts.onTrouble('camera') (the page opens the camera
+   *  again, then setVideo); frames but no tracker answer for 3 s -> the tracker starts again. */
+  _watchdog() {
+    if (!this.running || this.restarting) return;
+    const now = this.now();
+    if (typeof document !== 'undefined' && document.hidden) {   // (a background tab gets no frames: fine)
+      this.lastFrameAt = this.lastResultAt = now;
+      return;
+    }
+    if (now - (this.lastFrameAt ?? this.startedAt) > 3000) {
+      if (!this.camTrouble) { this.camTrouble = true; this._event('camera_stalled'); this.opts.onTrouble?.('camera'); }
+      return;
+    }
+    this.camTrouble = false;
+    if (this.path === 'server') return;                    // (the server tracker: its socket says when it's gone)
+    if (now - Math.max(this.lastResultAt, this.startedAt) > 3000) this._restartTracker('no answers');
+  }
+  /** a new tracker: the background thread again (its graphics context lost, or the thread gone);
+   *  failing again within a minute: this page's thread on the processor (slower, but it holds) */
+  async _restartTracker(reason) {
+    this.restarting = true;
+    const now = this.now();
+    this.restarts = (this.restarts || []).filter(t => now - t < 60000);
+    this.restarts.push(now);
+    const cpu = this.restarts.length >= 3 || this.path !== 'worker';
+    this._event('tracker_restart', { reason, from: this.path, to: cpu ? 'cpu' : 'worker' });
+    this.opts.onTrouble?.('tracker', reason);
+    try {
+      if (cpu) throw new Error('to the processor');
+      if (shared) { shared.worker.terminate(); shared = null; }
+      await preload();
+      shared.onResult = this._onShared;
+      this.path = 'worker';
+    } catch (e) {
+      try { await preloadMain('cpu'); this.path = 'cpu'; } catch (e2) { console.warn('hand tracker: no way to restart', e2); }
+    }
+    this.detectErrors = 0;
+    this.lastResultAt = this.now();
+    this.restarting = false;
+  }
+  /** a new camera (the old one stopped or froze): its frames from now on */
+  setVideo(video) {
+    this.video = video;
+    this.lastFrameAt = this.startedAt = this.now();
+    this.camTrouble = false;
+    this._event('camera_restart');
+    this._loop(++this._gen);
+  }
+  /** a line in the tracking log (hand_tracking.jsonl) the admin's report counts */
+  _event(ev, extra = {}) {
+    this.log.push({ t: r4(this.now() / 1000), ev, ...extra });
+  }
+
+  stop() { this.running = false; clearInterval(this._keyTimer); clearInterval(this._watchTimer); this.srv?.ws.close(); if (shared) shared.onResult = null; }
 
   /** Track on the server instead (TEST_TELEOP/tracker.py): for a computer too slow to track the
    *  hand itself. The camera's pictures go to url (a websocket) as JPEGs, at most two on the way;
@@ -563,6 +638,7 @@ export class HandControl {
 
   _result(m) {
     const now = this.now(), t = now / 1000;
+    this.lastResultAt = now;
     this.frames.push(now);
     while (this.frames.length && now - this.frames[0] > 1000) this.frames.shift();
     const v = this.video, W = v.videoWidth, H = v.videoHeight;

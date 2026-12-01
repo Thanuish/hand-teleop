@@ -80,6 +80,8 @@ color = [0.2, 1.0, 0.4, 0.55]
 read_first = true              # each task's description first (the clock stopped) until the candidate presses Start
 countdown_s = 3.0              # then this countdown before the clock runs
 pair_hold_s = 1.0              # the phone must be connected this long before the test goes on
+read_max_s = 120               # a task's card left this long without Start (a stuck page): the task starts anyway
+practice_min_s = 120           # the practice runs its full time (a new round when done); Skip / Finish only after this
 
 [tolerances]
 reach = 0.04                   # gripper this close to a reach target = touched
@@ -551,6 +553,7 @@ key = "pick"
 title = "Practice: pick and place"
 scored = false
 time_limit_s = 180
+repeat = true                  # done early: the cube back, again until the time is up (quick people practised under a minute)
 text = "Put the yellow cube in the green square. Lower the gripper until its ring turns green, pinch, lift, move, pinch to let go."
 objects = ["tut_cube"]
 markers = ["zone"]

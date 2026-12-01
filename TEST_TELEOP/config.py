@@ -420,10 +420,14 @@ def parse(raw: dict, p: Path | str = "<config>") -> Config:
 
     # ---- timing, tolerances, scoring, texts
     t = raw.get("timing", {})
-    c.keys(t, "timing", ("countdown_s", "pair_hold_s", "read_first"))
+    c.keys(t, "timing", ("countdown_s", "pair_hold_s", "read_first", "read_max_s", "practice_min_s"))
     timing = dict(countdown=c.num(t, "countdown_s", "timing", 3.0, lo=0, hi=30),
                   pair_hold=c.num(t, "pair_hold_s", "timing", 1.0, lo=0, hi=30),
-                  read_first=c.flag(t, "read_first", "timing", True))
+                  read_first=c.flag(t, "read_first", "timing", True),
+                  # a task's card up this long without Start (a candidate stuck): the task starts
+                  read_max=c.num(t, "read_max_s", "timing", 120.0, lo=10, hi=3600),
+                  # the practice: the Skip / Finish buttons only after this long (it runs the full time)
+                  practice_min=c.num(t, "practice_min_s", "timing", 120.0, lo=0, hi=3600))
     tl = raw.get("tolerances", {})
     tol_keys = dict(reach=0.03, slot_distance=0.016, slot_angle_deg=15.0, rest_speed=0.03, rest_height=0.008,
                     held_lift=0.02, held_distance=0.08, container_margin=0.01, flat_within_deg=25.842,

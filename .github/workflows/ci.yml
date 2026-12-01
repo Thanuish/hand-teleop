@@ -33,6 +33,8 @@ jobs:
         run: python -m vrteleop.test_teleop
       - name: hand control
         run: node TEST_TELEOP/web/hand/test/run.mjs
+      - name: hand tracking watchdog
+        run: node TEST_TELEOP/web/hand/test/watchdog.mjs
       - name: a scripted run through every task
         run: python -m TEST_TELEOP.screen_bot
 

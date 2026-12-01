@@ -38,7 +38,7 @@ import statistics as st
 from pathlib import Path
 
 MIN_GRASPS = 2                   # (a game has 3 objects: 2 gaps between grasps)
-QUALITY_VERSION = 2              # (bump when quality() measures differently: its caches are made again)
+QUALITY_VERSION = 3             # (bump when quality() measures differently: its caches are made again)
 
 DEFAULTS = dict(invite_skill=70.0, invite_skill_learner=55.0, invite_learning=65.0,
                 trainable_skill=40.0, trainable_learning=55.0, consider_skill=55.0,
@@ -131,6 +131,7 @@ def quality(jsonl: Path) -> dict | None:
     except (FileNotFoundError, json.JSONDecodeError):
         pass
     ts, lats, lost, total, server, paths, first_drive, last_drive = [], [], 0, 0, 0, {}, None, None
+    events = {}
     for line in jsonl.open(encoding="utf-8", errors="replace"):
         try:
             f = json.loads(line)
@@ -138,6 +139,9 @@ def quality(jsonl: Path) -> dict | None:
             continue
         t = f.get("t")
         if t is None:
+            continue
+        if f.get("ev"):                    # (an event, not a frame: the tracking or camera restarted)
+            events[f["ev"]] = events.get(f["ev"], 0) + 1
             continue
         ts.append(t)
         paths[f.get("dg") or f.get("path") or "?"] = paths.get(f.get("dg") or f.get("path") or "?", 0) + 1
@@ -161,7 +165,9 @@ def quality(jsonl: Path) -> dict | None:
              lost=round(lost / total, 3) if total else None,
              server=round(server / total, 3) if total else 0.0,
              setup_s=round(first_drive - ts[0], 1) if first_drive is not None else None,
-             device=max(paths, key=paths.get) if paths else None)
+             device=max(paths, key=paths.get) if paths else None,
+             tracker_restarts=events.get("tracker_restart", 0),
+             camera_restarts=events.get("camera_stalled", 0))
     try:
         cache.write_text(json.dumps(q), encoding="utf-8")
     except OSError:
@@ -180,6 +186,10 @@ def technical(q: dict | None, th: dict) -> list[str]:
         out.append(f"the hand was lost {round(100 * q['lost'])} % of the time (light, camera, or out of view)")
     if q.get("latency_ms") is not None and q["latency_ms"] > th["retest_latency_ms"]:
         out.append(f"tracking delay {q['latency_ms']} ms")
+    if q.get("tracker_restarts"):
+        out.append(f"the hand tracking stalled and restarted {q['tracker_restarts']} time(s) in the browser")
+    if q.get("camera_restarts"):
+        out.append(f"the camera stopped {q['camera_restarts']} time(s) (the page opened it again)")
     return out
 
 

@@ -63,7 +63,10 @@
         <div class="row"><label class="toggle"><input type="checkbox" id="accepting"> Accept new candidates</label>
           <span class="muted">Off: the link says "closed for a short update" (for a deploy); tests already running go on.</span></div>
         <div class="row" style="margin-top:10px">At most <input id="maxConc" type="number" min="1" max="200" class="w80"> tests at the same time
-          <span class="muted">(about 1 CPU core each on the server)</span><button id="saveLobby">Save</button><span class="muted" id="savedLobby"></span></div>
+          <span class="muted">(about 1 CPU core each on the server)</span></div>
+        <div class="row" style="margin-top:10px"><input id="attemptsPer" type="number" min="1" max="10" class="w80"> attempts per email
+          <span class="muted">(one counts from the start of the first scored game; setup and practice are free; ranked by the best)</span>
+          <button id="saveLobby">Save</button><span class="muted" id="savedLobby"></span></div>
       </div>
       <div class="card pad">
         <h3>Pass mark</h3>
@@ -118,6 +121,7 @@ async function load() {
     $('onlyPart').innerHTML = tasks.map(p => `<option value="${esc(p.key)}">${esc(p.title)}</option>`).join('');
     $('accepting').checked = data.settings.accepting !== false;
     $('maxConc').value = data.settings.max_concurrent;
+    $('attemptsPer').value = data.settings.attempts_per_email;
     $('verdictFilter').innerHTML +=Object.entries(data.verdicts).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('');
     loaded = true;
   }
@@ -156,7 +160,7 @@ function render() {
   document.querySelectorAll('th[data-k]').forEach(th => th.dataset.dir = th.dataset.k === sortKey ? (sortDir > 0 ? '▲' : '▼') : '');
   $('empty').classList.toggle('hidden', rows.length > 0);
   $('rows').innerHTML = rows.map(r => {
-    const status = { invited: 'not started', playing: 'in progress', done: 'finished', abandoned: 'left early', reset: 'retake allowed' }[r.status] || r.status;
+    const status = { invited: 'not started', playing: 'in progress', done: 'finished', abandoned: 'left early', reset: 'retake allowed', void: 'left before scoring' }[r.status] || r.status;
     const tag = r.test_run ? '<span class="tag">test run</span>' : !r.invited ? '<span class="tag warn" title="This email is not on the imported invite list (a typo?)">not invited</span>' : '';
     const learn = r.learning == null ? '' : `<div class="bar" title="Learning ${num(r.learning)} (50 = no change)"><i style="width:${Math.max(4, r.learning)}%" class="${r.learning >= 60 ? 'ok' : r.learning >= 45 ? 'mid' : 'low'}"></i></div>`;
     const verdict = r.verdict ? `<span class="pill v-${r.verdict}" title="${esc(r.summary)}">${esc(r.verdict_label)}</span>`
@@ -166,7 +170,7 @@ function render() {
       <td><div class="who">${esc(r.name) || '<span class="muted">—</span>'} ${tag}</div><div class="sub">${esc(r.email)}</div></td>
       <td>${esc(r.job)}</td>
       <td class="date">${day(r.invited_at)}</td><td class="date">${day(r.started)}</td><td class="date">${day(r.finished)}</td>
-      <td class="num">${r.attempts || ''}</td>
+      <td class="num" title="Attempts used (counted from the first scored game) / allowed${r.attempt_no ? `; the score is from attempt ${r.attempt_no}` : ''}">${r.attempts_used == null ? (r.attempts || '') : `${r.attempts_used}/${r.attempts_max}`}</td>
       <td class="num">${r.overall == null ? '' : `<b>${num(r.overall)}</b> <span class="grade g${esc(r.grade)}">${esc(r.grade || '')}</span>`}</td>
       <td>${learn}</td><td>${verdict}${tech}</td>
       <td class="actions">${r.code ? `<a class="btn ghost sm" href="/admin/report/${esc(r.code)}">Report</a>` : ''}
@@ -191,7 +195,7 @@ $('rows').onclick = async (e) => {
   if (rt) {
     e.stopPropagation();
     const r = data.candidates.find(x => x.code === rt.dataset.retake) || {};
-    if (!confirm(`Let ${r.name || r.email} take the test again? Their current attempt is kept (in the report and its folder).`)) return;
+    if (!confirm(`Give ${r.name || r.email} one more attempt? All their attempts and scores are kept; they're ranked by the best.`)) return;
     await fetch(`/admin/reset/${rt.dataset.retake}`, { method: 'POST' }); return load();
   }
   if (un) {
@@ -243,7 +247,8 @@ $('saveSettings').onclick = async () => {
 };
 async function saveLobby() {
   const r = await fetch('/admin/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ accepting: $('accepting').checked, max_concurrent: +$('maxConc').value }) });
+    body: JSON.stringify({ accepting: $('accepting').checked, max_concurrent: +$('maxConc').value,
+                           attempts_per_email: Math.max(1, +$('attemptsPer').value || 1) }) });
   $('savedLobby').textContent = r.ok ? 'saved' : 'not saved: ' + await r.text();
   setTimeout(() => $('savedLobby').textContent = '', 1500);
 }

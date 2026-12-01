@@ -36,7 +36,8 @@ for @sereact.ai accounts.
 | Column | Meaning |
 |---|---|
 | Name, email | as the candidate typed them (email lowercased) |
-| Status | `playing` (running now ●), `done`, `abandoned` (left without finishing), `reset` (retake allowed) |
+| Status | `playing` (running now ●), `done`, `abandoned` (left during a scored game), `void` (left before the first scored game: doesn't count) |
+| Tries | attempts used / allowed (e.g. `1/2`); hover to see which attempt the score is from |
 | Task columns | each task's score 0–100 and steps done; **hover** for its four parts |
 | Overall | the weighted mean of the tasks |
 | Grade | A ≥ 85, B ≥ 70, C ≥ 55, D ≥ 40, F below |
@@ -55,10 +56,20 @@ The grade tells you *how good*; the profile tells you *why*:
   That's the clearest single signal for teleoperation.
 - **Low everything with high economy:** probably gave up early (they moved little).
 
-### Retakes
+### Attempts and retakes
 
-**Allow retake** on a row lets that email take the test again. The old attempt is kept in its folder
-(nothing is deleted); the new one gets a new row.
+Each email gets **2 attempts** by default (Settings → "attempts per email"; or `ATTEMPTS_PER_EMAIL`
+for a new server). An attempt **counts only once the first scored game's countdown starts**. Setup,
+the camera check and the practice round are free: if the browser crashes or the tab closes before
+that, the candidate just enters their email again and starts over.
+
+- **Connection drop or closed tab mid-test:** the candidate enters the same email again (any browser)
+  and goes back to the test that is still running, as long as its simulator is alive (20 min without a
+  connection by default).
+- **Several attempts:** a person is ranked by their **best finished attempt**. The report lists all of
+  them, with which ones counted.
+- **Allow retake** gives that email **one more attempt** on top of the limit. Nothing is voided:
+  all attempts and scores stay.
 
 ### Your own test runs
 

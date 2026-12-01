@@ -21,7 +21,7 @@ scores them on completion, speed, precision and economy of motion.
 
 | Phase | What | Time limit | Scored |
 |---|---|---|---|
-| Sign-up | name, email, consent to the recording (one attempt per email) | | |
+| Sign-up | name, email, consent to the recording (2 attempts per email, counted from the first scored game) | | |
 | Setup | camera, light, tracking speed, hand in the box, the gestures | | |
 | Practice | pick up a block and put it on its target | 3:00 | no |
 | Game 1: sort by colour | red ball, blue cube and green cylinder into the bin of their colour | 5:00 | yes |

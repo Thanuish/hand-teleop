@@ -1,13 +1,13 @@
 ﻿"""The screening lobby: the one web server candidates connect to (through a tunnel such as
 Cloudflare Tunnel for remote candidates). One public link: a candidate enters name + email and
-agrees to the recording, once per email. It runs one simulator per candidate
+agrees to the recording (attempts_per_email attempts, 2 by default). It runs one simulator per candidate
 (TEST_TELEOP.worker --task screen, on a local port), relays the candidate's monitor page (and
 a phone used as the camera) to it, and shows the results to you.
 
     python -m TEST_TELEOP.lobby serve --tunnel             # start (or: start_screening.bat)
 
-Candidate:  /                 name + email, consent (one attempt per email; a cookie lets the
-                              same browser come back to a test in progress)
+Candidate:  /                 name + email, consent (an attempt counts from the first scored game;
+                              the same email in the same browser goes back to a test in progress)
             /play/<code>      the test page: the robot, the instructions, the hand control
             /h/<code>         a phone as the hand camera (QR code on the test page)
 You:        /admin            results, ranking, pass / fail, allow a retake (this PC only)
@@ -37,6 +37,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 from contextlib import closing
 from pathlib import Path
 
@@ -58,7 +59,10 @@ DB = DATA / "screening.db"
 SETTINGS = DATA / "settings.json"
 # accepting: new candidates may start (off: "closed for a short update", for a deploy: tests
 # already running go on). The environment can set the starting values (a container: MAX_CONCURRENT)
-DEFAULT_SETTINGS = {"max_concurrent": int(os.environ.get("MAX_CONCURRENT", 15)), "idle_timeout_min": 20, "accepting": True}
+DEFAULT_SETTINGS = {"max_concurrent": int(os.environ.get("MAX_CONCURRENT", 15)), "idle_timeout_min": 20, "accepting": True,
+                    # attempts an email may use; one counts from the start of its first scored task
+                    # (setup and practice are free), see counted()
+                    "attempts_per_email": int(os.environ.get("ATTEMPTS_PER_EMAIL", 2))}
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"     # no 0/O, 1/I
 
 
@@ -137,9 +141,10 @@ def _db() -> sqlite3.Connection:
                 code TEXT PRIMARY KEY, email TEXT, name TEXT NOT NULL DEFAULT '', batch TEXT NOT NULL,
                 created TEXT, status TEXT NOT NULL, started TEXT, finished TEXT, only TEXT);
             CREATE INDEX IF NOT EXISTS candidates_email ON candidates(email);
-            -- one attempt per email; an admin's "Allow retake" marks the old one 'reset'
-            CREATE UNIQUE INDEX IF NOT EXISTS candidates_email_live ON candidates(email)
-                WHERE email IS NOT NULL AND status != 'reset';
+            -- (was: one attempt per email. Now settings' attempts_per_email, checked in join())
+            DROP INDEX IF EXISTS candidates_email_live;
+            -- an admin's "Allow retake": attempts on top of attempts_per_email (none is voided)
+            CREATE TABLE IF NOT EXISTS extra_attempts (email TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0);
             -- the people invited (imported from Ashby on the admin page): matched to attempts by email
             CREATE TABLE IF NOT EXISTS invites (
                 email TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', job TEXT NOT NULL DEFAULT '',
@@ -179,11 +184,27 @@ def candidate(code: str) -> dict | None:
     return {k: r[k] for k in FIELDS} if r else None
 
 
-def attempt_of(email: str) -> tuple[str, dict] | None:
-    """The email's current attempt (not one an admin reset), if any."""
+def attempts_of(email: str) -> list[tuple[str, dict]]:
+    """The email's attempts, oldest first (not the ones an admin reset or that never began)."""
     with closing(_db()) as con:
-        r = con.execute("SELECT * FROM candidates WHERE email = ? AND status != 'reset'", (email,)).fetchone()
-    return (r["code"], {k: r[k] for k in FIELDS}) if r else None
+        rs = con.execute("SELECT * FROM candidates WHERE email = ? AND status NOT IN ('reset', 'void') "
+                         "ORDER BY created", (email,)).fetchall()
+    return [(r["code"], {k: r[k] for k in FIELDS}) for r in rs]
+
+
+def extra_attempts(email: str | None = None):
+    """Retakes an admin allowed: for one email (an int), or all (email -> n)."""
+    with closing(_db()) as con:
+        if email is None:
+            return {r["email"]: r["n"] for r in con.execute("SELECT * FROM extra_attempts")}
+        r = con.execute("SELECT n FROM extra_attempts WHERE email = ?", (email,)).fetchone()
+    return r["n"] if r else 0
+
+
+def allow_retake(email: str):
+    with closing(_db()) as con, con:
+        con.execute("INSERT INTO extra_attempts (email, n) VALUES (?, 1) "
+                    "ON CONFLICT(email) DO UPDATE SET n = n + 1", (email,))
 
 
 def update_candidate(code: str, **fields):
@@ -201,7 +222,7 @@ def delete_candidate(code: str):
 def new_candidate(batch: str, name: str = "", email: str | None = None, only: str | None = None,
                   status: str = "playing") -> str:
     """A new attempt with a fresh hidden code. only: a phase key (e.g. "tilt"): a test run of just
-    that part. Raises sqlite3.IntegrityError if the email already has an attempt."""
+    that part."""
     if only and only not in [p.key for p in cfg().task_phases]:
         raise ValueError(f"no task phase '{only}'")
     now = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -330,6 +351,59 @@ def session_dir(code: str, c: dict) -> Path:
 def results_of(code: str, c: dict) -> dict | None:
     p = session_dir(code, c) / "screen" / "attempt" / "results.json"
     return _load(p, None)
+
+
+def counted(code: str, c: dict) -> bool:
+    """Does this attempt use up one of the email's attempts? Once its first scored task has begun
+    (the countdown after the task's card): setup, practice, a crash or a closed tab before that
+    are free, the candidate just starts again."""
+    if c["status"] == "done":
+        return True
+    res = results_of(code, c)
+    if not res:
+        return False
+    if "scored_started" in res:
+        return bool(res["scored_started"])
+    # (results from before the flag: a scored task reached, or one with metrics)
+    scored = {p.key for p in cfg().scored_phases}
+    return bool(res.get("finished")) or res.get("phase") in scored or bool(scored & set(res.get("metrics") or {}))
+
+
+def settle_finished(code: str, c: dict) -> bool:
+    """A test its results say finished is done (also with its simulator gone: a lobby restart
+    before the reaper saw it), never abandoned. True: it was."""
+    res = results_of(code, c)
+    if not (res and res.get("finished")):
+        return False
+    update_candidate(code, status="done", finished=res.get("finished_at"))
+    return True
+
+
+def ended_as(code: str, c: dict) -> str:
+    """How a 'playing' attempt whose simulator is gone ended (the one rule: the reaper, a lobby
+    start, a rejoin, the admin pages): done if its results say finished, abandoned if it counted
+    (or a test run), else void (left before a scored task: never counted, like it never was)."""
+    if (results_of(code, c) or {}).get("finished"):
+        return "done"
+    return "abandoned" if not c.get("email") or counted(code, c) else "void"
+
+
+def settle(code: str, c: dict) -> str:
+    """Write how a 'playing' attempt whose simulator is gone ended (ended_as)."""
+    if settle_finished(code, c):
+        return "done"
+    status = ended_as(code, c)
+    update_candidate(code, status=status)
+    return status
+
+
+def finite_json(data) -> str:
+    """JSON for the admin pages: a NaN / Infinity (not JSON: the browser's parse fails, the page
+    stays blank) is written as null."""
+    try:
+        return json.dumps(data, allow_nan=False)
+    except ValueError:
+        return json.dumps(json.loads(json.dumps(data), parse_constant=lambda _: None))
 
 
 def passed(res: dict | None) -> bool | None:
@@ -482,9 +556,11 @@ JOIN_FORM = """<h1>Robot teleoperation test</h1>
 webcam, and play two short games after a practice round. It takes about 15-20 minutes.</p>
 <p><b>You need:</b> a computer with a webcam, Chrome or Edge, good light on your hand. A short setup
 checks everything before you start. <a href="/help" target="_blank" rel="noopener">Help: what you need, camera, controls</a></p>
-<p>You can take the test once. Use the email address you applied with.</p>
+<p>{attempts} Use the email address you applied with. If your connection drops or the tab closes,
+come back here in the same browser with the same email: you continue where you were.</p>
 {error}
 <form method="post" action="/join">
+ <input type="hidden" name="form_id" value="{form_id}">
  <label>Your name</label><input type="text" name="name" value="{name}" autocomplete="name" maxlength="80" required>
  <label>Your email</label><input type="email" name="email" value="{email}" autocomplete="email" maxlength="254" required>
  <div class="notice"><b>📷 Your camera</b>
@@ -498,8 +574,28 @@ checks everything before you start. <a href="/help" target="_blank" rel="noopene
 </form>"""
 
 ALREADY_TAKEN = """<h1>You've already taken the test</h1>
-<p>There is already an attempt for this email.</p>
+<p>{used}</p>
 <p>Something went wrong? Contact the person who sent you the link: they can allow a retake.</p>"""
+
+
+def attempts_text(n: int) -> str:
+    """The join form's line about attempts."""
+    if n <= 1:
+        return ("You can take the test once (the setup and the practice round don't count: "
+                "the attempt starts with the first scored game).")
+    return (f"You have {n} attempts. One counts from the start of the first scored game: "
+            "the setup and the practice round don't count.")
+
+
+def already_taken(n: int) -> str:
+    used = "This email has used its attempt." if n <= 1 else f"This email has used all {n} attempts."
+    return ALREADY_TAKEN.format(used=used)
+
+IN_PROGRESS = """<h1>Your test is open in another browser</h1>
+<p>A test for this email is running right now in another browser or tab. Go back to that one: it
+continues where you left it.</p>
+<p>Can't get back to it? Close it and try here again in a few minutes, or contact the person who
+sent you the link.</p>"""
 
 CLOSED = """<h1>Back in a few minutes</h1>
 <p>Short update in progress. Please try again in a few minutes.</p>"""
@@ -510,6 +606,10 @@ EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 def make_app(args) -> web.Application:
     workers: dict[str, Worker] = {}
+    join_locks: dict[str, list] = {}              # email -> [its lock, joins using it] (join())
+    # attempt code -> the sign-up form it came from (a random id per page load): a double click
+    # sends that form again before the first answer's cookie arrives, and gets the same attempt
+    join_forms: dict[str, str] = {}
     @web.middleware
     async def no_cache_scripts(request, handler):
         """Pages and scripts are revalidated on every load, so a fix reaches phones at once
@@ -524,6 +624,11 @@ def make_app(args) -> web.Application:
 
     async def on_startup(_):
         http["s"] = aiohttp.ClientSession()
+        # shortcut: assumes one lobby per data folder (a second one would end the first one's live
+        # tests); add a lock file if two lobbies ever share a folder
+        for code, c in candidates().items():     # (no simulator outlives the lobby: how each one ended)
+            if c["status"] == "playing":
+                settle(code, c)
         app["reaper"] = asyncio.create_task(reaper())
         if args.tunnel:
             start_tunnel()
@@ -565,13 +670,26 @@ def make_app(args) -> web.Application:
     # same server forwarding to 127.0.0.1 would otherwise look local)
     LOCAL_OPEN = os.environ.get("ADMIN_LOCAL_OPEN", "1") != "0"
 
+    def same_origin(request) -> bool:
+        """The request comes from a page of this site (Origin, else Referer, names its host)."""
+        src = request.headers.get("Origin") or request.headers.get("Referer") or ""
+        return bool(src) and urllib.parse.urlsplit(src).netloc.lower() == request.host.lower()
+
+    def local_host(request) -> bool:
+        """The address asked for is this computer's own (not another name that resolves to it: a
+        website's DNS rebinding would otherwise be 'local')."""
+        try:
+            return urllib.parse.urlsplit("//" + request.host).hostname in ("localhost", "127.0.0.1", "::1")
+        except ValueError:
+            return False
+
     def local_only(handler):
         """The admin pages: open on this computer (a request from itself, not through a proxy or
         tunnel); from anywhere else only with ADMIN_USER / ADMIN_PASSWORD (the browser's sign-in
         box, HTTP Basic: the site is https); without a password set, not from anywhere else."""
         async def wrapped(request):
             local = LOCAL_OPEN and request.remote in ("127.0.0.1", "::1") and "cf-connecting-ip" not in request.headers \
-                and "x-forwarded-for" not in request.headers
+                and "x-forwarded-for" not in request.headers and local_host(request)
             if not local:
                 if not ADMIN_PASSWORD:
                     return web.Response(status=403, text="The admin pages are closed here: set ADMIN_PASSWORD to open them.")
@@ -581,12 +699,17 @@ def make_app(args) -> web.Application:
                     import base64
                     try:
                         user, _, pw = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
-                        ok = secrets.compare_digest(user, ADMIN_USER) & secrets.compare_digest(pw, ADMIN_PASSWORD)
+                        ok = secrets.compare_digest(user.encode(), ADMIN_USER.encode()) & \
+                            secrets.compare_digest(pw.encode(), ADMIN_PASSWORD.encode())
                     except (ValueError, UnicodeDecodeError):
                         ok = False
                 if not ok:
                     return web.Response(status=401, text="Sign in to the screening admin.",
                                         headers={"WWW-Authenticate": 'Basic realm="Sereact screening admin", charset="UTF-8"'})
+            if request.method not in ("GET", "HEAD") and not same_origin(request):
+                # a change from another website (the browser sends the admin's sign-in along, and
+                # this PC is open without one): only the admin page itself may change things
+                return web.Response(status=403, text="Changes only from the admin page itself.")
             return await handler(request)
         return wrapped
 
@@ -627,22 +750,23 @@ def make_app(args) -> web.Application:
             for code, w in list(workers.items()):
                 c = cands.get(code)
                 res = results_of(code, c) if c else None
-                if res and res.get("finished") and c.get("status") == "playing":
-                    c["status"], c["finished"] = "done", res.get("finished_at")
-                    update_candidate(code, status="done", finished=c["finished"])
+                if res and res.get("finished") and c.get("status") == "playing" and settle_finished(code, c):
+                    c["status"] = "done"
                 idle = w.clients == 0 and time.time() - w.last_seen > 60 * st["idle_timeout_min"]
                 done_idle = res and res.get("finished") and w.clients == 0 and time.time() - w.last_seen > 30
                 if not w.alive() or idle or done_idle:
                     w.stop()
                     del workers[code]
-                    if c and c.get("status") == "playing" and not (res and res.get("finished")):
-                        update_candidate(code, status="abandoned")
+                    join_forms.pop(code, None)
+                    if c and c.get("status") == "playing":
+                        settle(code, c)
 
     # ---- candidate pages
     async def index(request):
         if not settings()["accepting"]:
             return page("Sereact · Teleoperation test", CLOSED)
-        return page("Sereact · Teleoperation test", JOIN_FORM.format(error="", name="", email=""))
+        return page("Sereact · Teleoperation test", JOIN_FORM.format(
+            form_id=secrets.token_urlsafe(16), error="", name="", email="", attempts=attempts_text(settings()["attempts_per_email"])))
 
     def to_play(request, code):
         """Off to the test, with the attempt's code in a cookie: the same browser may come back."""
@@ -656,10 +780,14 @@ def make_app(args) -> web.Application:
         form = await request.post()
         name = " ".join((form.get("name") or "").split())[:80]
         email = (form.get("email") or "").strip().lower()
+        form_id = (form.get("form_id") or "")[:64] or secrets.token_urlsafe(16)
+
+        max_att = max(1, settings()["attempts_per_email"])
 
         def again(msg):
-            return page("Sereact · Teleoperation test", JOIN_FORM.format(error=f'<p class="err">{html.escape(msg)}</p>',
-                                                              name=html.escape(name), email=html.escape(email)))
+            return page("Sereact · Teleoperation test", JOIN_FORM.format(error=f'<p class="err">{html.escape(msg)}</p>', form_id=html.escape(form_id),
+                                                              name=html.escape(name), email=html.escape(email),
+                                                              attempts=attempts_text(max_att)))
         if not name:
             return again("Please enter your name.")
         if len(email) > 254 or not EMAIL_RE.fullmatch(email):
@@ -668,25 +796,58 @@ def make_app(args) -> web.Application:
             return again("Please confirm the camera notice to take the test.")
         if not form.get("consent"):
             return again("Please agree to the recording to take the test.")
-        prev = attempt_of(email)
-        if prev is not None:
-            code, c = prev
-            if c["status"] == "playing" and secrets.compare_digest(request.cookies.get(ATTEMPT_COOKIE, ""), code):
-                await ensure_worker(code, c)          # the same browser coming back to its test
-                return to_play(request, code)
-            return page("Sereact · Teleoperation test", ALREADY_TAKEN)
-        if not settings()["accepting"]:                # (paused for an update: no new tests)
-            return page("Sereact · Teleoperation test", CLOSED)
+        # One join per email at a time: a double click on Start, or a refresh while the simulator
+        # is still starting, comes back to the same attempt instead of being turned away.
+        entry = join_locks.setdefault(email, [asyncio.Lock(), 0])    # [lock, joins using it]
+        entry[1] += 1
         try:
-            code = new_candidate(time.strftime("%Y-%m"), name=name, email=email)
-        except sqlite3.IntegrityError:                # (the same email, a moment ago)
-            return page("Sereact · Teleoperation test", ALREADY_TAKEN)
+            async with entry[0]:
+                return await _join_locked(request, name, email, max_att, form_id)
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0 and join_locks.get(email) is entry:
+                del join_locks[email]                  # (nobody waiting: the dict doesn't grow forever)
+
+    async def _join_locked(request, name, email, max_att, form_id):
+        cookie = request.cookies.get(ATTEMPT_COOKIE, "")
+        for code, c in attempts_of(email):
+            if c["status"] != "playing":
+                continue
+            # an attempt in progress. Its code is the only key to the test (/play, the
+            # websocket), so it goes back only to the browser holding it (the cookie, or the
+            # same sign-up form sent again: a double click): an email alone is not proof of who
+            # someone is.
+            own = secrets.compare_digest(cookie.encode(), code.encode()) or \
+                secrets.compare_digest(form_id.encode(), join_forms.get(code, "").encode())
+            w = workers.get(code)
+            alive = w is not None and w.alive()
+            if not alive and settle_finished(code, c):
+                continue                                   # (finished: done, it counts below)
+            if own and (alive or not counted(code, c)):
+                # (its simulator gone before a scored task: a fresh one, the practice again)
+                await ensure_worker(code, c)
+                return to_play(request, code)
+            if alive:
+                return page("Sereact · Teleoperation test", IN_PROGRESS)
+            settle(code, c)     # (another browser, nothing scored: void, start afresh; else abandoned)
+        atts = attempts_of(email)
+        for code, c in atts:                   # ended before a scored task began: never counted
+            if c["status"] == "abandoned" and not counted(code, c):
+                update_candidate(code, status="void")
+        allowed = max_att + extra_attempts(email)
+        if sum(counted(code, c) for code, c in atts) >= allowed:
+            return page("Sereact · Teleoperation test", already_taken(allowed))
+        if not settings()["accepting"]:            # (paused for an update: no new tests)
+            return page("Sereact · Teleoperation test", CLOSED)
+        code = new_candidate(time.strftime("%Y-%m"), name=name, email=email)
+        join_forms[code] = form_id
         try:
             await ensure_worker(code, candidate(code))
         except web.HTTPException:
             if code in workers:
                 workers.pop(code).stop()
-            delete_candidate(code)                   # (busy / didn't start: the attempt never began)
+            join_forms.pop(code, None)
+            delete_candidate(code)               # (busy / didn't start: the attempt never began)
             raise
         return to_play(request, code)
 
@@ -699,7 +860,7 @@ def make_app(args) -> web.Application:
     async def test_run(request):
         """The permanent test link: every visit is a new run with its own code and data folder
         (batch "Test runs"), straight into the test (no form): for testing the test itself."""
-        if not secrets.compare_digest(request.match_info["token"], test_token()):
+        if not secrets.compare_digest(request.match_info["token"].encode(), test_token().encode()):
             raise web.HTTPNotFound()
         try:
             code = new_candidate("Test runs", name="test run", only=request.query.get("only") or None)
@@ -711,6 +872,14 @@ def make_app(args) -> web.Application:
     async def play(request):
         code, c = lookup(request.match_info["code"])
         if c is None or c["status"] not in ("playing",):
+            raise web.HTTPFound("/")
+        w = workers.get(code)
+        if (w is None or not w.alive()) and settle_finished(code, c):
+            raise web.HTTPFound("/")                   # (finished, its simulator gone: done)
+        if (w is None or not w.alive()) and c.get("email") and counted(code, c):
+            # its simulator is gone in the middle of a scored task: that attempt is over (a new
+            # simulator would start the test again on the same attempt); the form gives the next
+            update_candidate(code, status="abandoned")
             raise web.HTTPFound("/")
         await ensure_worker(code, c)
         return static_page("screen.html", code)
@@ -747,6 +916,17 @@ def make_app(args) -> web.Application:
             return web.Response(status=304, headers={"ETag": tag, "Cache-Control": "no-cache"})
         return web.Response(body=body, headers={"Content-Type": "application/json", "Content-Encoding": enc,
                                                 "ETag": tag, "Cache-Control": "no-cache"})
+
+    async def sim_state(request):
+        """Is this test's simulator still there? (The test page asks when its connection is lost:
+        gone means it says so, instead of showing a frozen robot while reconnecting forever.)"""
+        code, c = lookup(request.match_info["code"])
+        w = workers.get(code)
+        status = c["status"] if c else None
+        if c and status == "playing" and (results_of(code, c) or {}).get("finished"):
+            status = "done"
+        return web.json_response({"alive": bool(w is not None and w.alive()), "status": status},
+                                 headers={"Cache-Control": "no-store"})
 
     async def ws_relay(request):
         code, c = lookup(request.match_info["code"])
@@ -790,7 +970,7 @@ def make_app(args) -> web.Application:
     def recommendation(code: str, cand: dict, res: dict | None) -> dict:
         """recommend.py's verdict for an attempt (cached until its results change; a test still
         running gets none yet)."""
-        if res is None or cand["status"] == "playing":
+        if res is None or status_now(code, cand) == "playing":
             return {}
         folder = session_dir(code, cand) / "screen" / "attempt"
         rp = folder / "results.json"
@@ -799,7 +979,12 @@ def make_app(args) -> web.Application:
         if hit and hit[0] == key:
             return hit[1]
         c = cfg()
-        r = R.recommend(res, R.quality(folder / "hand_tracking.jsonl"), c.scored_phases, c.recommendation,
+        try:
+            q = R.quality(folder / "hand_tracking.jsonl")
+        except Exception as e:      # (the browser writes that log: a bad one loses its quality, not the verdict)
+            print(f"[lobby] no tracking quality for {code}: {e!r}")
+            q = None
+        r = R.recommend(res, q, c.scored_phases, c.recommendation,
                         passed=passed(res) if c.scoring["must_complete"] else None)
         rec_cache[code] = (key, r)
         return r
@@ -811,23 +996,50 @@ def make_app(args) -> web.Application:
         inv = invites()
         by_email: dict[str, list] = {}
         out = []
+        extra, base = extra_attempts(), settings()["attempts_per_email"]
         for code, cand in candidates().items():
             if cand.get("email"):
                 by_email.setdefault(cand["email"], []).append((code, cand))
             else:
                 out.append(row(code, cand, [(code, cand)], None, c))
         for email in set(inv) | set(by_email):
-            att = by_email.get(email, [])
+            att = [a for a in by_email.get(email, []) if status_now(*a) != "void"] or by_email.get(email, [])
             live = [a for a in att if a[1]["status"] != "reset"]
-            latest = max(live or att, key=lambda a: a[1]["created"] or "") if att else None
-            out.append(row(*(latest or (None, None)), att, inv.get(email), c, email=email))
+            shown = shown_attempt(live) or (max(att, key=lambda a: a[1]["created"] or "") if att else None)
+            used = sum(counted(*a) for a in live)
+            out.append(row(*(shown or (None, None)), att, inv.get(email), c, email=email, used=used,
+                           allowed=base + extra.get(email, 0)))
         return out
 
-    def row(code, cand, attempts, invite, c, email=None):
+    def status_now(code: str, c: dict) -> str:
+        """The attempt's status as shown: a 'playing' one whose simulator is gone (a lobby restart,
+        before the reaper or the candidate came back) shows how it ended, not as live."""
+        if c["status"] != "playing" or (code in workers and workers[code].alive()):
+            return c["status"]
+        return ended_as(code, c)
+
+    def shown_attempt(live):
+        """The attempt a person is ranked by: the best finished one (highest overall), else one in
+        progress (so it shows live), else the latest. (A retake in progress never hides a score.)"""
+        if not live:
+            return None
+        st = {a[0]: status_now(*a) for a in live}
+        done = [(a, ((results_of(*a) or {}).get("scores") or {}).get("overall")) for a in live if st[a[0]] == "done"]
+        done = [(a, s) for a, s in done if s is not None]
+        if done:
+            return max(done, key=lambda x: x[1])[0]
+        playing = [a for a in live if st[a[0]] == "playing"]
+        if playing:
+            return playing[-1]
+        return max(live, key=lambda a: a[1]["created"] or "")
+
+    def row(code, cand, attempts, invite, c, email=None, used=None, allowed=None):
         r = {"id": email or code, "code": code, "email": email or "", "test_run": email is None,
              "invited": invite is not None, "name": (invite or {}).get("name") or (cand or {}).get("name", ""),
              "job": (invite or {}).get("job", ""), "invited_at": (invite or {}).get("invited_at"),
-             "attempts": len(attempts), "status": cand["status"] if cand else "invited"}
+             "attempts": len(attempts), "status": status_now(code, cand) if cand else "invited",
+             "attempts_used": used, "attempts_max": allowed,
+             "attempt_no": next((i + 1 for i, a in enumerate(attempts) if a[0] == code), None)}
         if cand is None:
             return r
         res = results_of(code, cand)
@@ -853,11 +1065,11 @@ def make_app(args) -> web.Application:
         return web.json_response({"settings": settings(), "candidates": rows(), "config": c.public(),
                                   "config_path": _rel(c.path), "config_error": _cfg_state["error"],
                                   "public_url": public_url(), "tunnel": bool(args.tunnel),
-                                  "test_path": f"/t/{test_token()}", "verdicts": R.VERDICTS})
+                                  "test_path": f"/t/{test_token()}", "verdicts": R.VERDICTS}, dumps=finite_json)
 
     async def admin_csv(_):
         buf = io.StringIO()
-        cols = ["name", "email", "job", "invited", "invited_at", "status", "attempts", "started", "finished", "overall", "grade",
+        cols = ["name", "email", "job", "invited", "invited_at", "status", "attempts", "attempts_used", "attempt_no", "started", "finished", "overall", "grade",
                 "verdict_label", "learning", "completion", "speed", "precision", "economy", "fps", "skipped", "summary"]
         cols += [p.key for p in cfg().scored_phases]
         wr = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
@@ -879,8 +1091,9 @@ def make_app(args) -> web.Application:
         res = results_of(code, cand)
         rec = recommendation(code, cand, res) if res else {}
         inv = invites().get(cand["email"]) if cand.get("email") else None
-        others = [dict(code=k, status=v["status"], started=v["started"], finished=v["finished"],
-                       overall=((results_of(k, v) or {}).get("scores") or {}).get("overall"))
+        others = [dict(code=k, status=status_now(k, v), started=v["started"], finished=v["finished"],
+                       overall=((results_of(k, v) or {}).get("scores") or {}).get("overall"),
+                       counted=v["status"] not in ("reset", "void") and counted(k, v))
                   for k, v in candidates().items() if cand.get("email") and v.get("email") == cand["email"]]
         folder = session_dir(code, cand)
         files = sorted((dict(path=str(p.relative_to(folder)).replace("\\", "/"), size=p.stat().st_size)
@@ -897,10 +1110,11 @@ def make_app(args) -> web.Application:
                                   ended_by=mt.get("ended_by"), grasps=mt.get("grasps"), attempts=mt.get("grasp_attempts"),
                                   drops=mt.get("drops"), path_m=round(mt.get("path_m") or 0, 2), homes=mt.get("homes", 0)))
         return web.json_response({
-            "code": code, "candidate": cand, "invite": inv, "attempts": others, "results_at": (res or {}).get("finished_at"),
+            "code": code, "candidate": dict(cand, status=status_now(code, cand)), "invite": inv, "attempts": others, "results_at": (res or {}).get("finished_at"),
             "scores": {k: v for k, v in sc.items() if k != "breakdown"}, "tasks": tasks, "pass": passed(res),
             "recommendation": {k: v for k, v in rec.items() if k != "quality"}, "quality": rec.get("quality"),
-            "files": files, "running": code in workers and workers[code].alive(), "thresholds": c.recommendation})
+            "files": files, "running": code in workers and workers[code].alive(), "thresholds": c.recommendation},
+            dumps=finite_json)
 
     async def admin_file(request):
         """A file of an attempt's folder (results, recordings, logs), for download."""
@@ -930,45 +1144,73 @@ def make_app(args) -> web.Application:
     async def admin_settings(request):
         """Lobby settings (settings.json) and the pass rule, which lives in the test's
         configuration ([scoring] pass_mark, must_complete: saved into the file, comments kept)."""
-        body = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(text="not JSON")
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest(text="not a JSON object")
+        # everything is checked before anything is written (no value is converted: 2.7, true or
+        # "2" for a number, "false" for accepting, are refused)
         st = settings()
+        limits = {"max_concurrent": (1, 200), "idle_timeout_min": (1, 600), "attempts_per_email": (1, 10)}
         for k in DEFAULT_SETTINGS:
-            if k in body:
-                st[k] = type(DEFAULT_SETTINGS[k])(body[k])
-        _save(SETTINGS, st)
+            if k not in body:
+                continue
+            v = body[k]
+            if k == "accepting":
+                if not isinstance(v, bool):
+                    raise web.HTTPBadRequest(text=f"{k}: true or false")
+            elif isinstance(v, bool) or not isinstance(v, int) or not limits[k][0] <= v <= limits[k][1]:
+                raise web.HTTPBadRequest(text=f"{k}: a whole number between {limits[k][0]} and {limits[k][1]}")
+            st[k] = v
         upd = {}
         if "pass_mark" in body:
-            v = float(body["pass_mark"])
-            upd[("scoring", "pass_mark")] = int(v) if v.is_integer() else v
+            v = body["pass_mark"]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 100:     # (NaN, inf: out of range)
+                raise web.HTTPBadRequest(text="pass_mark: a number between 0 and 100")
+            upd[("scoring", "pass_mark")] = int(v) if float(v).is_integer() else v
         if "must_complete" in body:
-            upd[("scoring", "must_complete")] = [str(x) for x in body["must_complete"]]
+            v, keys = body["must_complete"], {p.key for p in cfg().phases}
+            if not isinstance(v, list) or not all(isinstance(x, str) and x in keys for x in v):
+                raise web.HTTPBadRequest(text="must_complete: a list of the test's phase keys")
+            upd[("scoring", "must_complete")] = v
         if upd:
             try:
                 C.set_values(upd, cfg().path)
             except C.ConfigError as e:
                 raise web.HTTPBadRequest(text="\n".join(e.problems))
+        _save(SETTINGS, st)
         return web.json_response({"settings": st, "config": cfg().public()})
 
     async def admin_reset(request):
-        """Let a candidate take the test again: the attempt (its row and folder) is kept, marked
-        'reset', and the email may join again (a new attempt with a new code)."""
+        """Let a candidate take the test again: one more attempt for their email (all their
+        attempts and scores stay; they're ranked by the best). A test run (no email): marked
+        'reset'."""
         code, c = lookup(request.match_info["code"])
         if c is None:
             raise web.HTTPNotFound()
-        if code in workers:
-            workers.pop(code).stop()
-        update_candidate(code, status="reset")
+        if c.get("email"):
+            allow_retake(c["email"])
+        else:
+            if code in workers:
+                workers.pop(code).stop()
+            update_candidate(code, status="reset")
         return web.json_response({"ok": True})
 
     app["boot"] = int(time.time())
     app.router.add_get("/", index)
     app.router.add_post("/join", join)
+    async def join_get(_):                    # (a refresh / back button on a /join page: the form)
+        raise web.HTTPFound("/")
+    app.router.add_get("/join", join_get)
     app.router.add_get("/play/{code}", play)
     app.router.add_get("/t/{token}", test_run)
     app.router.add_get("/h/{code}", hand_camera)
     app.router.add_get("/qrh/{code}.svg", qr_hand)
     app.router.add_get("/s/{code}/scene.json", scene_json)
     app.router.add_get("/s/{code}/ws", ws_relay)
+    app.router.add_get("/s/{code}/state", sim_state)
     # hand tracking on the server for a computer too slow to do it (tracker.py: a process per user)
     tracker.add_routes(app, lambda code: code in workers and workers[code].alive(),
                        delegate=os.environ.get("TRACKER_DELEGATE", "cpu"))

@@ -151,6 +151,7 @@ class ScreenGame:
         self.paired_since = None
         self._next_check = 0.0
         self.finished = False
+        self.scored_started = False     # a scored task's countdown began (the attempt counts)
         self.message = ""
         self._setup_phase()
 
@@ -210,6 +211,7 @@ class ScreenGame:
         # [timing] read_first: the task's description first, the clock stopped and the robot still,
         # until the candidate presses Start (task_ready); then the countdown
         self.waiting = ph.kind == "task" and self.cfg.timing["read_first"]
+        self.waiting_since = d.time
         self.intro_until = d.time + self.cfg.timing["countdown"] if ph.kind == "task" and not self.waiting else None
         self._glitch0 = self.sim.arms.teleop[s].glitches
         if ph.kind == "task":
@@ -321,6 +323,11 @@ class ScreenGame:
         if getattr(self, "waiting", False) and self.phase.kind == "task" and not self.finished:
             self.waiting = False
             self.intro_until = self.d.time + self.cfg.timing["countdown"]
+            if self.phase.scored and not self.scored_started:
+                # the attempt counts from here (the lobby reads it from results.json): setup and
+                # practice don't use up one of the candidate's attempts
+                self.scored_started = True
+                self.write_results()
 
     def end_task(self, how: str):
         """The candidate ends the running task early: "skip" (too hard) or "finish" (done
@@ -329,10 +336,19 @@ class ScreenGame:
         ph = self.phase
         if ph.kind != "task" or self.finished or self.intro_until is not None or self.t0 is None:
             return
+        if not self.can_end():
+            return
         mt = self.metrics[ph.key]
         mt["ended_by"] = "skip" if how == "skip" else "finish"
         mt.setdefault("events", []).append([round(self.d.time - self.t0, 2), mt["ended_by"]])
         self._end_phase(ph.repeat and mt.get("rounds", 0) > 0, early=True)
+
+    def can_end(self) -> bool:
+        """May the candidate end the running task now (Skip / Finish)? Scored tasks: yes. The
+        practice: only after [timing] practice_min_s (it runs its full time, round after round)."""
+        if self.phase.scored or self.t0 is None:
+            return self.t0 is not None
+        return self.d.time - self.t0 >= self.cfg.timing["practice_min"]
 
     # ------------------------------------------------------------ tower (stack)
     def _next_block(self):
@@ -402,7 +418,8 @@ class ScreenGame:
         mujoco.mj_forward(self.m, self.d)
         self.done = {st.id: False for st in ph.steps}
         self.held = {n: False for n in ph.graspable}
-        self.message = f"Round {mt['rounds'] + 1}!"
+        self.message = (f"Round {mt['rounds'] + 1}!" if ph.scored
+                        else "Well done! Again, until the practice time is up.")
 
     def _show_target(self):
         steps = self.phase.steps
@@ -412,6 +429,9 @@ class ScreenGame:
         self.t0 = self.d.time
         self.intro_until = None
         self.sim.recorder.start(self.d.time)
+        if self.phase.scored and not self.scored_started:     # (no task card first: from the start)
+            self.scored_started = True
+            self.write_results()
 
     def _end_phase(self, completed: bool, early: bool = False):
         key = self.phase.key
@@ -453,6 +473,12 @@ class ScreenGame:
             return
         if self.waiting:                               # (reading the description: the robot holds still)
             self.sim.arms.frozen = {self.side}
+            # the card up too long without Start (a page that lost its card or its Start never
+            # arrived: the robot stood frozen with the hand still sending): the task starts
+            # (only while the hand drives: not while the candidate is setting the camera up again)
+            if d.time - self.waiting_since > self.cfg.timing["read_max"] and self.phone_connected():
+                self.message = "Starting the task…"
+                self.task_ready()
             return
         if self.intro_until is not None:
             # buzz wire: the arm holds still until the start (the loop stays around the wire)
@@ -742,7 +768,7 @@ class ScreenGame:
 
     def write_results(self):
         res = dict(candidate=self.sim.args.operator, started_at=self.started_at, only=self.only,
-                   finished=self.finished, phase=self.phase.key,
+                   finished=self.finished, phase=self.phase.key, scored_started=self.scored_started,
                    finished_at=time.strftime("%Y-%m-%d %H:%M:%S") if self.finished else None,
                    config_sha=self.config_sha, scores=self.scores(), metrics=self.metrics)
         tmp = self.results_path.with_suffix(".tmp")
@@ -761,7 +787,7 @@ class ScreenGame:
                     steps_done=mt.get("steps_done", 0), steps_total=mt.get("steps_total", 0),
                     steps=[dict(label=st.label, done=bool(self.done.get(st.id))) for st in p.steps],
                     phone=self.phone_connected(), finished=self.finished, message=self.message,
-                    homing=self.sim.arms.homing(self.side),
+                    homing=self.sim.arms.homing(self.side), can_end=self.can_end() if p.kind == "task" else False,
                     round=(mt.get("rounds", 0) + 1) if p.repeat and p.kind == "task" else None,
                     tower=(dict(height=mt.get("height", 0.0), best=mt.get("best_height", 0.0),
                                 target=mt.get("target_height"), falls=mt.get("falls", 0),

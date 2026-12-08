@@ -96,7 +96,7 @@ async function load() {
   $('actions').innerHTML = (c.email && c.status !== 'reset' ? `<button class="ghost" id="retake">Allow retake</button>` : '')
     + `<button class="ghost" onclick="print()">Print</button>`;
   if ($('retake')) $('retake').onclick = async () => {
-    if (!confirm('Let this candidate take the test again? This attempt stays (here and in its folder).')) return;
+    if (!confirm('Give this candidate one more attempt? All their attempts and scores stay; they\'re ranked by the best.')) return;
     await fetch(`/admin/reset/${code}`, { method: 'POST' }); load();
   };
   // verdict
@@ -133,10 +133,10 @@ async function load() {
       <td class="num">${t.path_m} m</td>
       <td>${t.ended_by === 'skip' ? '<span class="tag warn">skipped</span>' : t.ended_by === 'finish' ? '<span class="tag">finished early</span>' : t.completed ? 'done' : 'time up'}</td></tr>`).join('');
   // attempts
-  $('attempts').innerHTML = `<tr><th>Attempt</th><th>Status</th><th>Started</th><th class="num">Score</th></tr>`
+  $('attempts').innerHTML = `<tr><th>Attempt</th><th>Status</th><th>Counted</th><th>Started</th><th class="num">Score</th></tr>`
     + (d.attempts.length ? d.attempts : [{ code, status: c.status, started: c.started, overall: sc.overall }]).map(a =>
       `<tr><td>${a.code === code ? `<b>${esc(a.code)}</b>` : `<a href="/admin/report/${esc(a.code)}">${esc(a.code)}</a>`}</td>
-       <td>${esc(a.status)}</td><td class="date">${esc((a.started || '').slice(0, 16))}</td><td class="num">${a.overall ?? ''}</td></tr>`).join('');
+       <td>${esc(a.status)}</td><td>${a.counted ? 'yes' : '<span class="muted">no (before scoring)</span>'}</td><td class="date">${esc((a.started || '').slice(0, 16))}</td><td class="num">${a.overall ?? ''}</td></tr>`).join('');
   // files
   $('files').innerHTML = (d.files || []).map(f => `<tr><td><a href="/admin/file/${esc(code)}/${encodeURI(f.path)}">${esc(f.path)}</a></td>
       <td class="num muted">${size(f.size)}</td></tr>`).join('') || '<tr><td class="muted">no files yet</td></tr>';

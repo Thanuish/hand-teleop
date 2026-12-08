@@ -136,10 +136,28 @@ class TeleopSim:
 
     # ---------------------------------------------------------------- control
     def control(self, dt: float):
-        fresh = (time.perf_counter() - self.latest_input_t) < self.args.input_timeout
-        self.arms.control(self.d, self.latest_input if fresh else None, dt)
+        # An error here (a bad input sample, a game bug) used to end the simulation loop: the
+        # page then showed a frozen robot while its hand input was still received. Now it is
+        # logged (at most every 5 s, with the traceback) and the next tick goes on.
+        try:
+            fresh = (time.perf_counter() - self.latest_input_t) < self.args.input_timeout
+            self.arms.control(self.d, self.latest_input if fresh else None, dt)
+        except Exception as e:
+            self._tick_error("arms", e)
         if self.task_game is not None:
-            self.task_game.update(dt)
+            try:
+                self.task_game.update(dt)
+            except Exception as e:
+                self._tick_error("game", e)
+
+    def _tick_error(self, where: str, e: Exception):
+        self.tick_errors = getattr(self, "tick_errors", 0) + 1
+        now = time.perf_counter()
+        if now - getattr(self, "_tick_error_t", -1e9) > 5.0:
+            self._tick_error_t = now
+            import traceback
+            print(f"[server] error in the {where} tick ({self.tick_errors} so far), going on:", flush=True)
+            traceback.print_exception(e)
 
     # -------------------------------------------------------------- recording
     def record_frame(self):

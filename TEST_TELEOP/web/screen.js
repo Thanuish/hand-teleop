@@ -159,7 +159,7 @@ let wasHoming = false;
 // The tracker starts loading now (a few seconds the first time), the camera when the candidate
 // presses the button; the checklist (hand, fist, pinch, open) must be done before the hand
 // drives the robot. A phone can be the camera instead (/h/<code>): then this page only watches.
-let lastStatus = null, cam = null, hand = null, handState = null;
+let lastStatus = null, cam = null, hand = null, handState = null, phoneDrives = false;
 const tracker = preload();
 tracker.then(({ delegate }) => {
   $('trackerState').textContent = `Hand tracker ready (${delegate === 'GPU' ? 'graphics chip' : 'processor'})`;
@@ -238,8 +238,14 @@ const STEPS = again ? [
     if (st.fps >= 15 && st.fps < 24 && st.ms < 25 && !c.camOk)
       return `Your camera sends only ${st.fps} pictures a second. More light on you makes the robot smoother.`;
     if (st.fps >= 15) return true;
-    return c.slow ? `Slow (${st.fps} fps): close other tabs, plug in the charger, or continue anyway.`
-      : 'Measuring…';
+    if (!c.slow) return 'Measuring…';
+    // (under 10 a second the robot really does respond badly: 3 of 17 such tests got A to C,
+    // against 36 of 85 for the others)
+    return st.fps < 10
+      ? `Too slow: ${st.fps} pictures a second (15 or more needed). The robot will react late and miss grasps, `
+        + 'and that lowers your score. Try "Track on our server", close other tabs and apps, plug in the charger, '
+        + 'or use a faster computer.'
+      : `Slow (${st.fps} fps): close other tabs, plug in the charger, or continue anyway.`;
   }, { hold: 20 }],
   ['box', 'Hand in the box, palm to the camera', boxHint, { hold: 20 }],
   ['fist', 'Fist ✊ <b>pauses</b> the robot', (st) => st?.gesture === 'fist', { anim: anim('✋', '✊') }],
@@ -418,6 +424,7 @@ $('camBtn').addEventListener('click', async () => {
       status: () => lastStatus,
       gripMode: 'pinchToggle',             // (a pinch grips, the next lets go; the robot holds still while pinched)
       log: (frames) => window.__teleop?.send?.({ type: 'track_log', frames }),   // (the raw points, for tuning)
+      onTrouble: troubled,                 // (the tracking stalled: see troubled() below)
       onFrame: (st) => {
         handState = st;
         setupTick(st);
@@ -441,6 +448,29 @@ $('camBtn').addEventListener('click', async () => {
 if (again) navigator.permissions?.query({ name: 'camera' }).then((p) => {
   if (p.state === 'granted') $('camBtn').click();
 }).catch(() => {});
+// The hand tracking stalled (core.js's watchdog). 'tracker': it started again by itself; the 3D
+// view draws lighter (it shares the graphics chip, likely what failed). 'camera': no picture for
+// 3 s (the camera stopped, or another app took it): open it again.
+let camRetry = false;
+async function troubled(what) {
+  renderStep = RENDER_STEPS.length - 1;
+  if (what === 'tracker') { toast('Hand tracking restarted'); return; }
+  if (camRetry) return;
+  camRetry = true;
+  toast('Camera stopped: starting it again…');
+  try {
+    cam?.stop();                                            // (the frozen one first: the device is free again)
+    cam = await openCamera('user');
+    hand.setVideo(cam.video);
+    toast('Camera back');
+  } catch (e) {
+    cam = null;
+    connBanner('<b>Your camera stopped.</b> Close other apps that use the camera (video calls), then reload this page. '
+      + 'Your test goes on where you left it.');
+  } finally {
+    camRetry = false;
+  }
+}
 $('phoneCamBtn').addEventListener('click', (e) => {
   e.preventDefault();
   $('phoneCamQr').classList.toggle('hidden');
@@ -458,9 +488,10 @@ function showTaskCard(g, mode) {
   $('taskDemo').innerHTML = g.scored ? '' : '<p class="demoNote"><b>Out of room?</b> Fist, move back, open.</p>' + clutchDemo();
   const ctrls = ['✋ move', '✊ pause', '🤏 grip / let go', 'Q E turn', 'H home', '🖱 drag: look around', 'scroll: zoom'];
   $('taskCtrls').innerHTML = ctrls.map(c => `<span>${c}</span>`).join('');
-  $('taskMeta').textContent = mode === 'reading'
+  $('taskMeta').textContent = (mode === 'reading'
     ? `${fmt(g.limit)} · starts after a 3-second countdown`
-    : `${fmt(g.limit)} · the clock keeps running`;
+    : `${fmt(g.limit)} · the clock keeps running`)
+    + (g.scored ? '' : ' · the practice runs the full time: done early, do it again');
   const c = $('taskCard');
   c.classList.remove('hidden', 'reading', 'info');
   c.classList.add(mode);
@@ -468,7 +499,7 @@ function showTaskCard(g, mode) {
 function hideTaskCard() { cardMode = null; $('taskCard').classList.add('hidden'); }
 $('taskStart').addEventListener('click', (e) => {
   e.currentTarget.blur();
-  readySent = { phase: cardPhase, at: performance.now() };
+  readySent = { phase: cardPhase, at: performance.now(), first: performance.now() };
   hideTaskCard();
   window.__teleop?.send?.({ type: 'task_ready' });
 });
@@ -502,6 +533,40 @@ window.addEventListener('teleop-status', (ev) => {
   $('robotState').textContent = 'Robot connected';
   $('robotState').className = 'ok';
 });
+// Connection to the simulator lost: a banner after a few seconds; if the lobby says this test's
+// simulator is gone (finished, or stopped after a long disconnect), say what to do instead of
+// showing a frozen robot forever.
+let connDownAt = null, connTimer = null;
+function connBanner(html) {
+  $('connLost').innerHTML = html || '';
+  $('connLost').classList.toggle('hidden', !html);
+}
+async function checkConn() {
+  if (connDownAt === null) return;
+  const secs = (performance.now() - connDownAt) / 1000;
+  let st = null;
+  try { st = await (await fetch(`${window.TELEOP_BASE}/state`, { cache: 'no-store' })).json(); } catch { /* offline */ }
+  if (connDownAt === null) return;
+  if (st && !st.alive) {
+    connBanner(st.status === 'done'
+      ? '<b>Your test is complete.</b> Thank you! You can close this tab.'
+      : '<b>This test session has ended.</b> Go back to the <a href="/">start page</a> and enter the same email: '
+        + 'if you still have an attempt left, you can start again.');
+    window.__teleopNoReconnect = true;                      // (no more reconnects either)
+    $('robotState').textContent = 'Robot disconnected';
+    $('robotState').className = 'bad';
+    return;                                                  // (no more checks: it won't come back)
+  }
+  if (secs > 3) connBanner(st ? '<b>Connection to the robot lost.</b> Reconnecting…'
+                              : '<b>Your internet connection dropped.</b> Reconnecting… keep this tab open.');
+  connTimer = setTimeout(checkConn, 3000);
+}
+window.addEventListener('teleop-conn', (ev) => {
+  if (ev.detail.open) { clearTimeout(connTimer); connDownAt = null; connBanner(''); return; }
+  if (connDownAt !== null) return;          // (already down: each failed reconnect, ~1/s, closes again)
+  connDownAt = performance.now();
+  connTimer = setTimeout(checkConn, 3000);
+});
 window.addEventListener('teleop-scene-error', (ev) => {
   $('robotState').textContent = 'Connecting to the robot… (retrying)';
   $('robotState').className = 'bad';
@@ -513,7 +578,15 @@ window.addEventListener('teleop-status', (ev) => {
   $('phaseTitle').textContent = g.round ? `${g.title}  ·  round ${g.round}` : g.title;
   $('phaseText').textContent = g.text;
   const pairing = g.kind === 'pair';
-  $('start').classList.toggle('hidden', !pairing);
+  // the setup: before the test, and again whenever this page's hand isn't driving mid-test (a
+  // reload: before, the setup stayed hidden after the practice, Start was never pressed, and the
+  // hand sent nothing for the rest of the test). Not when a phone is the camera (g.phone: its
+  // input arrives from there).
+  if (g.phone && !hand?.armed) phoneDrives = true;   // (a phone's hand: it may leave the picture, g.phone false)
+  const resume = !pairing && !hand?.armed && !phoneDrives && !g.finished;
+  $('start').classList.toggle('hidden', !pairing && !resume);
+  $('readyText').innerHTML = resume ? '<b>All set.</b> Press Start to go on with the test where you left it.'
+    : '<b>All set.</b> Practice first (not scored), then two games. Keep your hand in the box.';
   if (!pairing && cam && hand?.armed) $('handBox').classList.toggle('hidden', !!g.finished);
   $('done').classList.toggle('hidden', !g.finished);
   // steps
@@ -555,8 +628,10 @@ window.addEventListener('teleop-status', (ev) => {
   // the task's description: first on its own (the 3D scene hidden, the clock stopped) until the
   // candidate presses Start; during the task the info button opens it again over the scene
   lastTask = g;
-  if (g.kind === 'task' && g.waiting) {
+  if (resume) { if (cardMode) hideTaskCard(); }          // (the setup first: the task's card after it)
+  else if (g.kind === 'task' && g.waiting) {
     if (readySent?.phase !== g.phase) showTaskCard(g, 'reading');
+    else if (performance.now() - readySent.first > 8000) { readySent = null; showTaskCard(g, 'reading'); }   // (Start never took: the card again)
     else if (performance.now() - readySent.at > 2000) { readySent.at = performance.now(); window.__teleop?.send?.({ type: 'task_ready' }); }
   }
   else if (cardMode === 'reading') hideTaskCard();
@@ -564,6 +639,8 @@ window.addEventListener('teleop-status', (ev) => {
   $('count').textContent = g.intro > 0 ? Math.ceil(g.intro) : '';
   // while a task runs: task info, Home, Skip and Finish
   $('taskBar').classList.toggle('hidden', !(g.kind === 'task' && !g.waiting && g.intro === 0 && !g.finished && hand?.armed));
+  // (the practice runs its full time: Skip / Finish only after a while, the server says when)
+  for (const b of ['skipBtn', 'finishBtn']) $(b).classList.toggle('hidden', g.can_end === false);
   if (g.homing && !wasHoming) toast('🏠 Going home…');
   wasHoming = !!g.homing;
   if (g.message && g.message !== lastMsg) toast(g.message);

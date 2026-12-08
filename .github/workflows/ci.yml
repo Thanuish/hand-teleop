@@ -29,10 +29,14 @@ jobs:
       - run: pip install -r requirements.txt
       - name: configuration
         run: python -m TEST_TELEOP.check_config
+      - name: lobby attempts and admin pages
+        run: python -m TEST_TELEOP.test_lobby
       - name: clutch mapping and smoothing
         run: python -m vrteleop.test_teleop
       - name: hand control
         run: node TEST_TELEOP/web/hand/test/run.mjs
+      - name: hand tracking watchdog
+        run: node TEST_TELEOP/web/hand/test/watchdog.mjs
       - name: a scripted run through every task
         run: python -m TEST_TELEOP.screen_bot
 

@@ -164,6 +164,9 @@
 .help a { color: #9bd8ff; }
 #boxWarn { position: fixed; left: 50%; top: 110px; transform: translateX(-50%); z-index: 12; padding: 10px 18px; border-radius: 12px;
            font-weight: 700; background: rgba(255,194,74,.16); border: 1px solid rgba(255,194,74,.6); color: #ffd98a; }
+#connLost { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 40; max-width: 460px; padding: 18px 22px;
+            border-radius: 14px; background: rgba(18,20,28,.95); border: 1px solid rgba(255,95,109,.75); color: #f1f3f8; font-size: 16px; line-height: 1.5; }
+#connLost a { color: #9fc1ff; }
 #boxWarn.out { background: rgba(255,95,109,.2); border-color: rgba(255,95,109,.75); color: #ffc2c8; }
 #taskBar { position: fixed; right: 18px; bottom: 18px; z-index: 11; display: flex; gap: 10px; align-items: center; }
 #taskBar .btn.ghost { background: rgba(18,20,28,.88); }
@@ -300,7 +303,7 @@
             <button class="btn ghost" id="slowBtn">Continue anyway</button>
           </div>
           <div id="readyBox" class="hidden">
-            <p><b>All set.</b> Practice first (not scored), then two games. Keep your hand in the box.</p>
+            <p id="readyText"><b>All set.</b> Practice first (not scored), then two games. Keep your hand in the box.</p>
             <button class="btn" id="goBtn">Start the practice</button>
           </div>
           <div id="trackerState">Loading the hand tracker…</div>
@@ -321,6 +324,7 @@
     <div class="keys">✋ move · ✊ pause · 🤏 grip / let go · <b>Q E</b> turn · <b>H</b> home · <b>C</b> bigger camera</div>
   </div>
   <div id="boxWarn" class="hidden"></div>
+  <div id="connLost" class="hidden" role="alert"></div>
   <div id="taskBar" class="hidden">
     <button class="btn ghost" id="infoBtn" title="The task again (the clock keeps running)">ⓘ Task info</button>
     <button class="btn ghost" id="homeBtn" title="Gripper back to start (H)">🏠 Home <span class="k">H</span></button>

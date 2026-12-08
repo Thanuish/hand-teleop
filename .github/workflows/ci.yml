@@ -29,6 +29,8 @@ jobs:
       - run: pip install -r requirements.txt
       - name: configuration
         run: python -m TEST_TELEOP.check_config
+      - name: lobby attempts and admin pages
+        run: python -m TEST_TELEOP.test_lobby
       - name: clutch mapping and smoothing
         run: python -m vrteleop.test_teleop
       - name: hand control

@@ -369,6 +369,43 @@ def counted(code: str, c: dict) -> bool:
     return bool(res.get("finished")) or res.get("phase") in scored or bool(scored & set(res.get("metrics") or {}))
 
 
+def settle_finished(code: str, c: dict) -> bool:
+    """A test its results say finished is done (also with its simulator gone: a lobby restart
+    before the reaper saw it), never abandoned. True: it was."""
+    res = results_of(code, c)
+    if not (res and res.get("finished")):
+        return False
+    update_candidate(code, status="done", finished=res.get("finished_at"))
+    return True
+
+
+def ended_as(code: str, c: dict) -> str:
+    """How a 'playing' attempt whose simulator is gone ended (the one rule: the reaper, a lobby
+    start, a rejoin, the admin pages): done if its results say finished, abandoned if it counted
+    (or a test run), else void (left before a scored task: never counted, like it never was)."""
+    if (results_of(code, c) or {}).get("finished"):
+        return "done"
+    return "abandoned" if not c.get("email") or counted(code, c) else "void"
+
+
+def settle(code: str, c: dict) -> str:
+    """Write how a 'playing' attempt whose simulator is gone ended (ended_as)."""
+    if settle_finished(code, c):
+        return "done"
+    status = ended_as(code, c)
+    update_candidate(code, status=status)
+    return status
+
+
+def finite_json(data) -> str:
+    """JSON for the admin pages: a NaN / Infinity (not JSON: the browser's parse fails, the page
+    stays blank) is written as null."""
+    try:
+        return json.dumps(data, allow_nan=False)
+    except ValueError:
+        return json.dumps(json.loads(json.dumps(data), parse_constant=lambda _: None))
+
+
 def passed(res: dict | None) -> bool | None:
     """Overall >= the pass mark and every must_complete phase completed (config [scoring])."""
     if not res or not res.get("finished") or res.get("only"):     # (a test of one part: no verdict)
@@ -587,6 +624,11 @@ def make_app(args) -> web.Application:
 
     async def on_startup(_):
         http["s"] = aiohttp.ClientSession()
+        # shortcut: assumes one lobby per data folder (a second one would end the first one's live
+        # tests); add a lock file if two lobbies ever share a folder
+        for code, c in candidates().items():     # (no simulator outlives the lobby: how each one ended)
+            if c["status"] == "playing":
+                settle(code, c)
         app["reaper"] = asyncio.create_task(reaper())
         if args.tunnel:
             start_tunnel()
@@ -633,13 +675,21 @@ def make_app(args) -> web.Application:
         src = request.headers.get("Origin") or request.headers.get("Referer") or ""
         return bool(src) and urllib.parse.urlsplit(src).netloc.lower() == request.host.lower()
 
+    def local_host(request) -> bool:
+        """The address asked for is this computer's own (not another name that resolves to it: a
+        website's DNS rebinding would otherwise be 'local')."""
+        try:
+            return urllib.parse.urlsplit("//" + request.host).hostname in ("localhost", "127.0.0.1", "::1")
+        except ValueError:
+            return False
+
     def local_only(handler):
         """The admin pages: open on this computer (a request from itself, not through a proxy or
         tunnel); from anywhere else only with ADMIN_USER / ADMIN_PASSWORD (the browser's sign-in
         box, HTTP Basic: the site is https); without a password set, not from anywhere else."""
         async def wrapped(request):
             local = LOCAL_OPEN and request.remote in ("127.0.0.1", "::1") and "cf-connecting-ip" not in request.headers \
-                and "x-forwarded-for" not in request.headers
+                and "x-forwarded-for" not in request.headers and local_host(request)
             if not local:
                 if not ADMIN_PASSWORD:
                     return web.Response(status=403, text="The admin pages are closed here: set ADMIN_PASSWORD to open them.")
@@ -649,7 +699,8 @@ def make_app(args) -> web.Application:
                     import base64
                     try:
                         user, _, pw = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
-                        ok = secrets.compare_digest(user, ADMIN_USER) & secrets.compare_digest(pw, ADMIN_PASSWORD)
+                        ok = secrets.compare_digest(user.encode(), ADMIN_USER.encode()) & \
+                            secrets.compare_digest(pw.encode(), ADMIN_PASSWORD.encode())
                     except (ValueError, UnicodeDecodeError):
                         ok = False
                 if not ok:
@@ -699,18 +750,16 @@ def make_app(args) -> web.Application:
             for code, w in list(workers.items()):
                 c = cands.get(code)
                 res = results_of(code, c) if c else None
-                if res and res.get("finished") and c.get("status") == "playing":
-                    c["status"], c["finished"] = "done", res.get("finished_at")
-                    update_candidate(code, status="done", finished=c["finished"])
+                if res and res.get("finished") and c.get("status") == "playing" and settle_finished(code, c):
+                    c["status"] = "done"
                 idle = w.clients == 0 and time.time() - w.last_seen > 60 * st["idle_timeout_min"]
                 done_idle = res and res.get("finished") and w.clients == 0 and time.time() - w.last_seen > 30
                 if not w.alive() or idle or done_idle:
                     w.stop()
                     del workers[code]
                     join_forms.pop(code, None)
-                    if c and c.get("status") == "playing" and not (res and res.get("finished")):
-                        # left before a scored task began: never counted ('void', like it never was)
-                        update_candidate(code, status="abandoned" if not c.get("email") or counted(code, c) else "void")
+                    if c and c.get("status") == "playing":
+                        settle(code, c)
 
     # ---- candidate pages
     async def index(request):
@@ -768,19 +817,19 @@ def make_app(args) -> web.Application:
             # websocket), so it goes back only to the browser holding it (the cookie, or the
             # same sign-up form sent again: a double click): an email alone is not proof of who
             # someone is.
-            own = secrets.compare_digest(cookie, code) or secrets.compare_digest(form_id, join_forms.get(code, ""))
+            own = secrets.compare_digest(cookie.encode(), code.encode()) or \
+                secrets.compare_digest(form_id.encode(), join_forms.get(code, "").encode())
             w = workers.get(code)
             alive = w is not None and w.alive()
+            if not alive and settle_finished(code, c):
+                continue                                   # (finished: done, it counts below)
             if own and (alive or not counted(code, c)):
                 # (its simulator gone before a scored task: a fresh one, the practice again)
                 await ensure_worker(code, c)
                 return to_play(request, code)
             if alive:
                 return page("Sereact · Teleoperation test", IN_PROGRESS)
-            if not counted(code, c):
-                update_candidate(code, status="void")     # (another browser, nothing scored: start afresh)
-                continue
-            update_candidate(code, status="abandoned")    # (a scored task lost with its simulator)
+            settle(code, c)     # (another browser, nothing scored: void, start afresh; else abandoned)
         atts = attempts_of(email)
         for code, c in atts:                   # ended before a scored task began: never counted
             if c["status"] == "abandoned" and not counted(code, c):
@@ -811,7 +860,7 @@ def make_app(args) -> web.Application:
     async def test_run(request):
         """The permanent test link: every visit is a new run with its own code and data folder
         (batch "Test runs"), straight into the test (no form): for testing the test itself."""
-        if not secrets.compare_digest(request.match_info["token"], test_token()):
+        if not secrets.compare_digest(request.match_info["token"].encode(), test_token().encode()):
             raise web.HTTPNotFound()
         try:
             code = new_candidate("Test runs", name="test run", only=request.query.get("only") or None)
@@ -825,6 +874,8 @@ def make_app(args) -> web.Application:
         if c is None or c["status"] not in ("playing",):
             raise web.HTTPFound("/")
         w = workers.get(code)
+        if (w is None or not w.alive()) and settle_finished(code, c):
+            raise web.HTTPFound("/")                   # (finished, its simulator gone: done)
         if (w is None or not w.alive()) and c.get("email") and counted(code, c):
             # its simulator is gone in the middle of a scored task: that attempt is over (a new
             # simulator would start the test again on the same attempt); the form gives the next
@@ -919,7 +970,7 @@ def make_app(args) -> web.Application:
     def recommendation(code: str, cand: dict, res: dict | None) -> dict:
         """recommend.py's verdict for an attempt (cached until its results change; a test still
         running gets none yet)."""
-        if res is None or cand["status"] == "playing":
+        if res is None or status_now(code, cand) == "playing":
             return {}
         folder = session_dir(code, cand) / "screen" / "attempt"
         rp = folder / "results.json"
@@ -928,7 +979,12 @@ def make_app(args) -> web.Application:
         if hit and hit[0] == key:
             return hit[1]
         c = cfg()
-        r = R.recommend(res, R.quality(folder / "hand_tracking.jsonl"), c.scored_phases, c.recommendation,
+        try:
+            q = R.quality(folder / "hand_tracking.jsonl")
+        except Exception as e:      # (the browser writes that log: a bad one loses its quality, not the verdict)
+            print(f"[lobby] no tracking quality for {code}: {e!r}")
+            q = None
+        r = R.recommend(res, q, c.scored_phases, c.recommendation,
                         passed=passed(res) if c.scoring["must_complete"] else None)
         rec_cache[code] = (key, r)
         return r
@@ -947,7 +1003,7 @@ def make_app(args) -> web.Application:
             else:
                 out.append(row(code, cand, [(code, cand)], None, c))
         for email in set(inv) | set(by_email):
-            att = [a for a in by_email.get(email, []) if a[1]["status"] != "void"] or by_email.get(email, [])
+            att = [a for a in by_email.get(email, []) if status_now(*a) != "void"] or by_email.get(email, [])
             live = [a for a in att if a[1]["status"] != "reset"]
             shown = shown_attempt(live) or (max(att, key=lambda a: a[1]["created"] or "") if att else None)
             used = sum(counted(*a) for a in live)
@@ -955,25 +1011,33 @@ def make_app(args) -> web.Application:
                            allowed=base + extra.get(email, 0)))
         return out
 
+    def status_now(code: str, c: dict) -> str:
+        """The attempt's status as shown: a 'playing' one whose simulator is gone (a lobby restart,
+        before the reaper or the candidate came back) shows how it ended, not as live."""
+        if c["status"] != "playing" or (code in workers and workers[code].alive()):
+            return c["status"]
+        return ended_as(code, c)
+
     def shown_attempt(live):
-        """The attempt a person is ranked by: one in progress first (so it shows live), else the
-        best finished one (highest overall), else the latest."""
+        """The attempt a person is ranked by: the best finished one (highest overall), else one in
+        progress (so it shows live), else the latest. (A retake in progress never hides a score.)"""
         if not live:
             return None
-        playing = [a for a in live if a[1]["status"] == "playing"]
-        if playing:
-            return playing[-1]
-        done = [(a, ((results_of(*a) or {}).get("scores") or {}).get("overall")) for a in live if a[1]["status"] == "done"]
+        st = {a[0]: status_now(*a) for a in live}
+        done = [(a, ((results_of(*a) or {}).get("scores") or {}).get("overall")) for a in live if st[a[0]] == "done"]
         done = [(a, s) for a, s in done if s is not None]
         if done:
             return max(done, key=lambda x: x[1])[0]
+        playing = [a for a in live if st[a[0]] == "playing"]
+        if playing:
+            return playing[-1]
         return max(live, key=lambda a: a[1]["created"] or "")
 
     def row(code, cand, attempts, invite, c, email=None, used=None, allowed=None):
         r = {"id": email or code, "code": code, "email": email or "", "test_run": email is None,
              "invited": invite is not None, "name": (invite or {}).get("name") or (cand or {}).get("name", ""),
              "job": (invite or {}).get("job", ""), "invited_at": (invite or {}).get("invited_at"),
-             "attempts": len(attempts), "status": cand["status"] if cand else "invited",
+             "attempts": len(attempts), "status": status_now(code, cand) if cand else "invited",
              "attempts_used": used, "attempts_max": allowed,
              "attempt_no": next((i + 1 for i, a in enumerate(attempts) if a[0] == code), None)}
         if cand is None:
@@ -1001,7 +1065,7 @@ def make_app(args) -> web.Application:
         return web.json_response({"settings": settings(), "candidates": rows(), "config": c.public(),
                                   "config_path": _rel(c.path), "config_error": _cfg_state["error"],
                                   "public_url": public_url(), "tunnel": bool(args.tunnel),
-                                  "test_path": f"/t/{test_token()}", "verdicts": R.VERDICTS})
+                                  "test_path": f"/t/{test_token()}", "verdicts": R.VERDICTS}, dumps=finite_json)
 
     async def admin_csv(_):
         buf = io.StringIO()
@@ -1027,7 +1091,7 @@ def make_app(args) -> web.Application:
         res = results_of(code, cand)
         rec = recommendation(code, cand, res) if res else {}
         inv = invites().get(cand["email"]) if cand.get("email") else None
-        others = [dict(code=k, status=v["status"], started=v["started"], finished=v["finished"],
+        others = [dict(code=k, status=status_now(k, v), started=v["started"], finished=v["finished"],
                        overall=((results_of(k, v) or {}).get("scores") or {}).get("overall"),
                        counted=v["status"] not in ("reset", "void") and counted(k, v))
                   for k, v in candidates().items() if cand.get("email") and v.get("email") == cand["email"]]
@@ -1046,10 +1110,11 @@ def make_app(args) -> web.Application:
                                   ended_by=mt.get("ended_by"), grasps=mt.get("grasps"), attempts=mt.get("grasp_attempts"),
                                   drops=mt.get("drops"), path_m=round(mt.get("path_m") or 0, 2), homes=mt.get("homes", 0)))
         return web.json_response({
-            "code": code, "candidate": cand, "invite": inv, "attempts": others, "results_at": (res or {}).get("finished_at"),
+            "code": code, "candidate": dict(cand, status=status_now(code, cand)), "invite": inv, "attempts": others, "results_at": (res or {}).get("finished_at"),
             "scores": {k: v for k, v in sc.items() if k != "breakdown"}, "tasks": tasks, "pass": passed(res),
             "recommendation": {k: v for k, v in rec.items() if k != "quality"}, "quality": rec.get("quality"),
-            "files": files, "running": code in workers and workers[code].alive(), "thresholds": c.recommendation})
+            "files": files, "running": code in workers and workers[code].alive(), "thresholds": c.recommendation},
+            dumps=finite_json)
 
     async def admin_file(request):
         """A file of an attempt's folder (results, recordings, logs), for download."""
@@ -1083,28 +1148,39 @@ def make_app(args) -> web.Application:
             body = await request.json()
         except ValueError:
             raise web.HTTPBadRequest(text="not JSON")
+        if not isinstance(body, dict):
+            raise web.HTTPBadRequest(text="not a JSON object")
+        # everything is checked before anything is written (no value is converted: 2.7, true or
+        # "2" for a number, "false" for accepting, are refused)
         st = settings()
         limits = {"max_concurrent": (1, 200), "idle_timeout_min": (1, 600), "attempts_per_email": (1, 10)}
         for k in DEFAULT_SETTINGS:
-            if k in body:
-                try:
-                    st[k] = type(DEFAULT_SETTINGS[k])(body[k])
-                except (TypeError, ValueError):
-                    raise web.HTTPBadRequest(text=f"{k}: not a valid value")
-                if k in limits and not limits[k][0] <= st[k] <= limits[k][1]:
-                    raise web.HTTPBadRequest(text=f"{k}: between {limits[k][0]} and {limits[k][1]}")
-        _save(SETTINGS, st)
+            if k not in body:
+                continue
+            v = body[k]
+            if k == "accepting":
+                if not isinstance(v, bool):
+                    raise web.HTTPBadRequest(text=f"{k}: true or false")
+            elif isinstance(v, bool) or not isinstance(v, int) or not limits[k][0] <= v <= limits[k][1]:
+                raise web.HTTPBadRequest(text=f"{k}: a whole number between {limits[k][0]} and {limits[k][1]}")
+            st[k] = v
         upd = {}
         if "pass_mark" in body:
-            v = float(body["pass_mark"])
-            upd[("scoring", "pass_mark")] = int(v) if v.is_integer() else v
+            v = body["pass_mark"]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 100:     # (NaN, inf: out of range)
+                raise web.HTTPBadRequest(text="pass_mark: a number between 0 and 100")
+            upd[("scoring", "pass_mark")] = int(v) if float(v).is_integer() else v
         if "must_complete" in body:
-            upd[("scoring", "must_complete")] = [str(x) for x in body["must_complete"]]
+            v, keys = body["must_complete"], {p.key for p in cfg().phases}
+            if not isinstance(v, list) or not all(isinstance(x, str) and x in keys for x in v):
+                raise web.HTTPBadRequest(text="must_complete: a list of the test's phase keys")
+            upd[("scoring", "must_complete")] = v
         if upd:
             try:
                 C.set_values(upd, cfg().path)
             except C.ConfigError as e:
                 raise web.HTTPBadRequest(text="\n".join(e.problems))
+        _save(SETTINGS, st)
         return web.json_response({"settings": st, "config": cfg().public()})
 
     async def admin_reset(request):

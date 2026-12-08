@@ -116,7 +116,7 @@ async function load() {
   if (!loaded) {
     const tasks = data.config.phases.filter(p => p.kind === 'task');
     $('passScore').value = data.config.pass_mark;
-    $('mustComplete').innerHTML = tasks.filter(p => !p.scored).map(p =>
+    $('mustComplete').innerHTML = tasks.map(p =>
       `<label><input type="checkbox" class="must" value="${esc(p.key)}" ${data.config.must_complete.includes(p.key) ? 'checked' : ''}> ${esc(p.title)} must be completed</label>`).join(' ');
     $('onlyPart').innerHTML = tasks.map(p => `<option value="${esc(p.key)}">${esc(p.title)}</option>`).join('');
     $('accepting').checked = data.settings.accepting !== false;
